@@ -1,0 +1,5 @@
+/* Genie additions: only what replaced assets need. Everything else is the reference stylesheet. */
+.site-navigation-isolation .site-switcher__home svg.genie-lockup{width:144px;height:20px;padding:1px 0 0 0}
+.genie-legal-mark{display:block;color:var(--theme-surface-on-surface)}
+.lightbox__content .genie-lightbox-video{width:100%;height:100%;object-fit:contain;background:#000}
+.genie-subnav-icon{display:flex;width:100%;height:100%;align-items:center;justify-content:center;font-size:28px;color:var(--theme-surface-on-surface)}
