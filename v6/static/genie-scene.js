@@ -1,0 +1,535 @@
+/* Genie hero (v6): ONE continuous shot.
+ * A single photographed wheat field (keyed from its sky, alpha in a second JPEG) stays fixed in front.
+ * Behind it, ONE sky dome rotates: the sun arcs across and sets, a physically based Rayleigh/Mie sky
+ * (computed into a small LUT each frame the sun moves) carries day -> golden hour -> sunset -> blue hour;
+ * photo cloud texture rides the dome; a photographed Milky Way star field is mapped onto the dome and
+ * wheels about a celestial pole below the horizon. Starlight vs scattered light is purely a function of
+ * sun elevation, so nothing ever dissolves between photographs. The same field is relit continuously from
+ * the sky (key, rim on awns when backlit, exposure, cool moonless night).
+ * Visual picker (top-right of the hero): Rotating sky (default) | Golden hour | Sunset | Night | Clouds (v3 video).
+ * Query params: ?scene=rotating|golden|sunset|night|clouds  ?t=<sec into the cycle>  &freeze=1  &q=<0.25..1>
+ */
+(function () {
+  'use strict';
+
+  // ------------------------------------------------------------------ cycle (tune here)
+  var CYCLE = 60;                        // seconds per full day/night loop
+  // sun elevation (deg) keyed over the cycle: a smooth periodic curve, so t=0 and t=CYCLE are identical
+  var SUN_KEYS = [[0, 26], [10, 16], [16, 6], [20, 0.5], [23, -4], [27, -10], [31, -18], [40, -18], [45, -10], [49, -3], [52, 3], [56, 13], [60, 26]];
+  var PRESETS = { golden: 17.4, sunset: 21.2, night: 37 };
+  var OVERLAY_T = 10;
+  var STORE_KEY = 'genie-hero-visual';
+
+  var qs = new URLSearchParams(location.search);
+  var freeze = qs.get('freeze') === '1';
+  var clean = qs.get('clean') === '1';   // render without the frame overlay (used to bake the poster)
+  var forcedQ = qs.has('q') ? Math.max(0.25, Math.min(1, parseFloat(qs.get('q')) || 0.75)) : 0;
+
+  function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
+  function smooth(a, b, x) { x = clamp((x - a) / (b - a), 0, 1); return x * x * (3 - 2 * x); }
+  function ease(x) { x = clamp(x, 0, 1); return x * x * x * (x * (6 * x - 15) + 10); }
+  function kf(t, keys) {
+    for (var i = 0; i < keys.length - 1; i++) {
+      var a = keys[i], b = keys[i + 1];
+      if (t >= a[0] && t <= b[0]) return b[0] === a[0] ? b[1] : a[1] + (b[1] - a[1]) * ease((t - a[0]) / (b[0] - a[0]));
+    }
+    return keys[keys.length - 1][1];
+  }
+  // periodic Catmull-Rom over SUN_KEYS (C1-continuous through the loop point; no easing stalls)
+  function sunDegAt(t) {
+    t = ((t % CYCLE) + CYCLE) % CYCLE;
+    var K = SUN_KEYS, n = K.length - 1, i = 0;
+    while (i < n - 1 && t > K[i + 1][0]) i++;
+    function P(j) { j = ((j % n) + n) % n; return K[j]; }
+    var p0 = P(i - 1), p1 = K[i], p2 = K[i + 1], p3 = P(i + 2);
+    var t1 = p1[0], t2 = p2[0], u = (t - t1) / (t2 - t1);
+    var m1 = (p2[1] - p0[1]) / ((p2[0] - p0[0] + CYCLE) % CYCLE || CYCLE);
+    var m2 = (p3[1] - p1[1]) / ((p3[0] - p1[0] + CYCLE) % CYCLE || CYCLE);
+    var h = t2 - t1, u2 = u * u, u3 = u2 * u;
+    return (2 * u3 - 3 * u2 + 1) * p1[1] + (u3 - 2 * u2 + u) * h * m1 + (-2 * u3 + 3 * u2) * p2[1] + (u3 - u2) * h * m2;
+  }
+
+  // ------------------------------------------------------------------ overlay keyframes (port of overlay_state)
+  function overlayState(t) {
+    var T = OVERLAY_T;
+    var h1 = 0.103;
+    var h2 = kf(t, [[0, .180], [2.6, .180], [3.8, .277], [7.4, .277], [8.6, .180], [T, .180]]);
+    var h3 = kf(t, [[0, .732], [5.0, .732], [6.0, .712], [9.0, .712], [9.9, .732], [T, .732]]);
+    var h4 = 0.798;
+    var v1 = kf(t, [[0, .087], [1.2, .087], [2.4, .256], [6.2, .256], [7.6, .087], [T, .087]]);
+    var v2 = kf(t, [[0, .537], [3.0, .537], [4.2, .371], [8.0, .371], [9.2, .537], [T, .537]]);
+    var v3 = 0.605, v4 = 0.817;
+    var v5 = kf(t, [[0, .898], [4.4, .898], [5.6, .935], [8.8, .935], [9.8, .898], [T, .898]]);
+    var v6 = kf(t, [[0, .710], [1.5, .710], [2.5, .680], [5.5, .680], [6.5, .710], [T, .710]]);
+    var cx = kf(t, [[0, .500], [3.5, .490], [7.0, .510], [T, .500]]);
+    var cy = kf(t, [[0, .497], [5.0, .507], [T, .497]]);
+    var lines = [
+      ['h', h1, 0, 1, 1], ['h', h2, 0, 1, 1], ['h', h3, 0, 1, 1], ['h', h4, 0, 1, 1],
+      ['v', v1, 0, 1, 1], ['v', v3, h2, h3, 1], ['v', v4, 0, 1, 1],
+      ['v', v5, 0, 1, kf(t, [[0, 1], [4.4, 1], [5.2, 0], [9.2, 0], [9.9, 1], [T, 1]])],
+      ['v', v2, h1, h2, 1], ['v', v2, h3, 1, 1],
+      ['v', v6, h1, h2, kf(t, [[0, 1], [5.5, 1], [6.3, 0], [9.0, 0], [9.8, 1], [T, 1]])]
+    ];
+    // x0,x1,y0,y1, dx,dy,zoom,boost(0..255), alpha
+    var panels = [
+      [v1, 1.0, h1, h2, .05, -.04, 1.10, 5, 1.0],
+      [0.0, v1, h1, h2, -.02, .62, 1.0, 16, kf(t, [[0, 1], [1.0, 1], [1.6, 0], [7.6, 0], [8.4, 1], [T, 1]])],
+      [v1, v2, h3, h4, 0.0, -.26, 1.30, 2, 1.0],
+      [v3, v4, h2, h3, .03, .22, 1.0, 48, 1.0],                       // outside_circle
+      [v1, v1 + .075, h4, h4 + .13, .02, -.30, 1.0, -10, kf(t, [[0, 0], [4.8, 0], [5.4, 1], [8.0, 1], [8.6, 0], [T, 0]])],
+      [v4, v5, 0.0, h1, 0.0, .80, 1.0, 40, kf(t, [[0, 0], [2.0, 0], [2.6, 1], [6.6, 1], [7.2, 0], [T, 0]])]
+    ];
+    return { lines: lines, panels: panels, circle: [cx, cy, 0.48] };
+  }
+
+  // ------------------------------------------------------------------ scene state at cycle time t
+  function sceneParams(t) {
+    var deg = sunDegAt(t);
+    var e = deg * Math.PI / 180;
+    // sun azimuth sweeps right->left behind the field; the dome itself spins once per cycle
+    var u = ((t % CYCLE) + CYCLE) % CYCLE / CYCLE;
+    return {
+      sunElev: e, sunAz: 0.55 - 0.9 * u,
+      stars: smooth(-4, -13, deg), night: smooth(-6, -16, deg),
+      dome: u * 2 * Math.PI
+    };
+  }
+
+  // ------------------------------------------------------------------ shaders
+  var VS = 'attribute vec2 a;void main(){gl_Position=vec4(a,0.,1.);}';
+
+  // single-scattering Rayleigh + Mie sky LUT (from v4), (relative azimuth, sqrt(elevation))
+  var FS_SKY = [
+    'precision highp float;',
+    'uniform vec2 uSize; uniform float uSunElev;',
+    'const float PI=3.14159265;',
+    'vec2 rsi(vec3 r0, vec3 rd, float sr){float a=dot(rd,rd);float b=2.0*dot(rd,r0);float c=dot(r0,r0)-sr*sr;float d=b*b-4.0*a*c;',
+    ' if(d<0.0) return vec2(1e5,-1e5);return vec2((-b-sqrt(d))/(2.0*a),(-b+sqrt(d))/(2.0*a));}',
+    'vec3 atmo(vec3 r, vec3 pSun){',
+    ' vec3 r0=vec3(0.0,6372e3,0.0); float rP=6371e3, rA=6471e3; vec3 kR=vec3(5.5e-6,13.0e-6,22.4e-6); float kM=21e-6; float shR=8e3, shM=1.2e3; float g=0.76;',
+    ' vec2 p=rsi(r0,r,rA); if(p.x>p.y) return vec3(0.0); p.y=min(p.y,rsi(r0,r,rP).x);',
+    ' float iS=(p.y-p.x)/16.0; float iT=0.0; vec3 tR=vec3(0.0), tM=vec3(0.0); float oR=0.0, oM=0.0;',
+    ' float mu=dot(r,pSun); float mumu=mu*mu; float gg=g*g;',
+    ' float pR=3.0/(16.0*PI)*(1.0+mumu); float pM=3.0/(8.0*PI)*((1.0-gg)*(mumu+1.0))/(pow(1.0+gg-2.0*mu*g,1.5)*(2.0+gg));',
+    ' for(int i=0;i<16;i++){ vec3 iP=r0+r*(iT+iS*0.5); float iH=length(iP)-rP; float odR=exp(-iH/shR)*iS; float odM=exp(-iH/shM)*iS; oR+=odR; oM+=odM;',
+    '  float jS=rsi(iP,pSun,rA).y/8.0; float jT=0.0; float jR=0.0, jM=0.0; float shadow=1.0;',
+    '  for(int j=0;j<8;j++){ vec3 jP=iP+pSun*(jT+jS*0.5); float jH=length(jP)-rP; if(jH<0.0){shadow=0.0;} jR+=exp(-jH/shR)*jS; jM+=exp(-jH/shM)*jS; jT+=jS; }',
+    '  vec3 att=exp(-(kM*(oM+jM)+kR*(oR+jR))); tR+=odR*att*shadow; tM+=odM*att*shadow; iT+=iS; }',
+    ' float mw=mix(1.0,0.10,smoothstep(0.02,0.20,uSunElev)); return 22.0*(pR*kR*tR+pM*kM*tM*mw);}',
+    'void main(){ vec2 uv=gl_FragCoord.xy/uSize; float az=(uv.x*2.0-1.0)*PI; float el=uv.y*uv.y*0.5*PI;',
+    ' vec3 d=vec3(sin(az)*cos(el),sin(el),cos(az)*cos(el)); vec3 s=vec3(0.0,sin(uSunElev),cos(uSunElev));',
+    ' vec3 c=atmo(d,s); gl_FragColor=vec4(c/(1.0+c),1.0);}'
+  ].join('\n');
+
+  var FS_MAIN = [
+    'precision highp float;',
+    'uniform vec4 uCover; uniform float uTime; uniform float uSunElev; uniform float uSunAz; uniform float uStars; uniform float uNight; uniform float uDome; uniform float uZoom; uniform float uPan;',
+    'uniform sampler2D uSky; uniform sampler2D uField; uniform sampler2D uAlpha; uniform sampler2D uStarsTex; uniform sampler2D uClouds;',
+    'uniform vec4 uPA[6]; uniform vec4 uPB[6]; uniform float uPAl[6]; uniform vec3 uCirc;',
+    'const float PI=3.14159265; const float HZ=0.565; const float F=1.15;',
+    'float h12(vec2 p){vec3 p3=fract(vec3(p.xyx)*0.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}',
+    'vec2 h22(vec2 p){vec3 p3=fract(vec3(p.xyx)*vec3(.1031,.1030,.0973));p3+=dot(p3,p3.yzx+33.33);return fract((p3.xx+p3.yz)*p3.zy);}',
+    'float vn(vec2 p){vec2 i=floor(p),f=fract(p);vec2 u=f*f*(3.0-2.0*f);',
+    ' return mix(mix(h12(i),h12(i+vec2(1,0)),u.x),mix(h12(i+vec2(0,1)),h12(i+vec2(1,1)),u.x),u.y);}',
+    'float fbm3(vec2 p){float s=0.0,a=0.5;mat2 m=mat2(1.6,1.2,-1.2,1.6);for(int i=0;i<3;i++){s+=a*vn(p);p=m*p;a*=0.5;}return s;}',
+    'vec3 rotX(vec3 v,float a){float c=cos(a),s=sin(a);return vec3(v.x,c*v.y-s*v.z,s*v.y+c*v.z);}',
+    'vec3 rotY(vec3 v,float a){float c=cos(a),s=sin(a);return vec3(c*v.x+s*v.z,v.y,-s*v.x+c*v.z);}',
+    'vec3 rotZ(vec3 v,float a){float c=cos(a),s=sin(a);return vec3(c*v.x-s*v.y,s*v.x+c*v.y,v.z);}',
+    'vec3 sunDir(){ return normalize(vec3(sin(uSunAz)*cos(uSunElev), sin(uSunElev), cos(uSunAz)*cos(uSunElev))); }',
+    'vec3 skyLut(vec3 d, vec3 sd){ float el=asin(clamp(d.y,0.0,1.0)); float az=atan(d.x,d.z)-atan(sd.x,sd.z);',
+    ' az=mod(az+PI,2.0*PI)-PI; vec2 uv=vec2(az/(2.0*PI)+0.5, sqrt(el/(0.5*PI))); vec3 c=texture2D(uSky,uv).rgb; c=min(c,vec3(0.985)); return c/(1.0-c);}',
+    'vec3 sunCol(float e){ float deg=max(e*57.2958,-1.0); float m=1.0/(sin(max(e,0.0))+0.15*pow(max(deg+3.885,0.01),-1.253)); return exp(-vec3(0.11,0.29,0.62)*min(m,38.0)*0.6);}',
+    // sky dome: direction d (y up, z forward)
+    'vec3 sky(vec3 d, vec3 sd, vec3 sc){',
+    ' vec3 c=skyLut(d,sd); float dl=smoothstep(0.02,0.22,uSunElev); c=mix(vec3(dot(c,vec3(0.2126,0.7152,0.0722))),c,1.0+0.55*dl)*(1.0-0.18*dl);',
+    ' float gh=smoothstep(-0.01,0.04,uSunElev)*(1.0-smoothstep(0.16,0.34,uSunElev)); float hw=smoothstep(0.0,0.5,d.y); float cl0=dot(c,vec3(0.2126,0.7152,0.0722)); float st0=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3); vec3 gs=max(mix(vec3(cl0),c,1.0+mix(0.35,0.95,hw)*(1.0-st0)),0.0)*mix(vec3(1.10,0.86,0.80),vec3(0.80,0.96,1.20),hw); gs=mix(gs,cl0*vec3(1.30,0.86,0.46),(1.0-hw)*0.55); gs*=0.88; c=mix(c,gs,gh);',
+    // starlight: a photographed Milky Way mapped onto the dome, wheeling about a pole below the horizon
+    ' if(uStars>0.001){',
+    '  vec3 q=rotX(d,-0.62); q=rotY(q,uDome); q=rotX(q,0.85);',          // celestial pole tilted below the north horizon
+    '  vec2 st=vec2(atan(q.x,q.z)/(2.0*PI)+0.5, acos(clamp(q.y,-1.0,1.0))/PI);',
+    '  vec3 star=vec3(0.0);',
+    '  float pa=1.32/(uCover.z*uZoom);',                                     // angular size of one device pixel
+    '  for(int L=0;L<2;L++){ float R=(L==0)?520.0:190.0; vec3 pq=q*R; vec3 cl=floor(pq);',     // crisp point stars on the sphere (3D cell hash)
+    '   float hs=h12(cl.xy+cl.z*17.31+float(L)*41.7); if(hs>((L==0)?0.905:0.84)){',
+    '    vec3 o=vec3(h22(cl.yz+cl.x*3.1),h12(cl.zx+7.7))*0.5+0.25; vec3 sdir=normalize(cl+o);',
+    '    vec3 df=q-sdir; float dd=dot(df,df)/(pa*pa);',
+    '    float mag=pow(fract(hs*13.7),(L==0)?2.0:4.0); float tw=0.6+0.4*sin(uTime*(1.5+4.0*hs)+hs*40.0);',
+    '    vec3 tint=mix(vec3(0.72,0.83,1.0),vec3(1.0,0.86,0.68),fract(hs*7.3));',
+    '    star+=tint*(exp(-dd*1.1)+exp(-dd*0.12)*0.06*mag)*mag*tw*((L==0)?0.55:1.6); } }',
+    '  float mwb=dot(q,normalize(vec3(0.35,0.25,0.9))); float mwa=atan(q.y,q.x);',               // Milky Way: soft band along a great circle
+    '  vec2 mu=vec2(abs(fract(mwa/(2.0*PI)*1.5)*2.0-1.0),0.48+mwb*0.9); mu=vec2(0.5,0.48)+mat2(0.91,-0.41,0.41,0.91)*(mu-vec2(0.5,0.48));',
+    '  vec3 mw=texture2D(uStarsTex,clamp(mu,0.0,1.0),4.0).rgb; float band=exp(-mwb*mwb*14.0);',
+    '  star+=pow(mw,vec3(1.5))*band*(0.40+0.60*fbm3(q.xy*6.0+q.z*3.0))*0.30;',
+    '  float ext=smoothstep(0.0,0.18,d.y);',                               // atmospheric extinction near the horizon
+    '  c+=star*uStars*mix(0.25,1.0,ext);',
+    '  c+=vec3(0.010,0.016,0.012)*uNight*(1.0-smoothstep(0.0,0.2,d.y));', // faint green airglow band
+    ' }',
+    ' c+=vec3(0.0012,0.0020,0.0055)*uNight;',
+    ' float bh=smoothstep(0.03,-0.05,uSunElev)*(1.0-0.7*uNight); c+=vec3(0.006,0.014,0.040)*bh*(0.5+0.5*smoothstep(0.0,0.5,d.y));',
+    // photographed cloud texture riding the dome (plane projection), lit by sun colour, fading with the light
+    ' if(d.y>0.0){ vec2 cp=d.xz/(d.y+0.06); cp=vec2(cos(uDome*0.5)*cp.x-sin(uDome*0.5)*cp.y, sin(uDome*0.5)*cp.x+cos(uDome*0.5)*cp.y)*0.18+vec2(uTime*0.004,0.0);',
+    '  vec3 ct=texture2D(uClouds,fract(cp)).rgb; float cloud=smoothstep(0.22,0.55,ct.r-ct.b*0.55+0.35)*smoothstep(0.02,0.16,d.y);',
+    '  float light=clamp(dot(sc,vec3(0.33))*1.4,0.0,1.4); vec3 ccol=mix(c*0.80,sc*0.85+c*0.45,0.60)*(0.55+0.45*ct.r);',
+    '  c=mix(c,ccol,cloud*mix(0.40,0.22,smoothstep(0.0,0.06,uSunElev)*(1.0-smoothstep(0.16,0.32,uSunElev)))*smoothstep(-0.12,0.05,uSunElev)); }',
+    // sun disc + glow
+    ' float mu=dot(d,sd); c+=sc*(smoothstep(0.99990,0.99996,mu)*30.0+pow(max(mu,0.0),800.0)*1.6+pow(max(mu,0.0),40.0)*mix(0.20,0.04,smoothstep(0.03,0.25,uSunElev)))*smoothstep(-0.04,0.01,uSunElev);',
+    ' return c; }',
+    // the one field photograph, relit continuously
+    'vec4 field(vec2 v, vec3 sd, vec3 sc, vec3 zen, vec3 hzc){',
+    ' float fg=smoothstep(HZ,1.0,v.y); float fld=smoothstep(HZ-0.002,HZ+0.03,v.y);',
+    ' float gust=fbm3(vec2(v.x*2.4-uTime*0.32,v.y*1.6+uTime*0.04)); float wave=sin(v.x*13.0-uTime*1.55+gust*4.5+v.y*5.0);',
+    ' vec2 uv=v; uv.x+=fld*(0.0008+0.0060*fg*fg)*(0.55*wave+1.3*(gust-0.5)); uv.y+=fld*fg*0.0016*(gust-0.5);',
+    ' uv=clamp(uv,vec2(0.001),vec2(0.999));',
+    ' float a=texture2D(uAlpha,uv).r; vec3 alb=texture2D(uField,uv).rgb; vec3 alb2=texture2D(uField,uv,2.5).rgb;',
+    ' alb=pow(alb,vec3(2.2));',                                             // to linear
+    ' float lum=dot(alb,vec3(0.2126,0.7152,0.0722)); float edge=clamp((lum-dot(pow(alb2,vec3(2.2)),vec3(0.2126,0.7152,0.0722)))*6.0,0.0,1.0);',
+    ' float up=max(uSunElev,0.0); float back=smoothstep(0.55,0.02,uSunElev)*smoothstep(-0.10,0.01,uSunElev);',
+    // key light: the photo was shot in soft backlight -> rescale by sky + sun energy, then add rim on thin awns
+    ' float dayk=smoothstep(0.03,0.22,uSunElev); vec3 zf=mix(zen,vec3(dot(zen,vec3(0.2126,0.7152,0.0722)))*vec3(1.05,1.0,0.92),dayk*0.75); vec3 hf=mix(hzc,vec3(dot(hzc,vec3(0.2126,0.7152,0.0722)))*vec3(1.06,1.0,0.9),dayk*0.75);',
+    ' vec3 key=sc*(0.35+1.25*sin(up)) + zf*1.6 + hf*0.55;',
+    ' vec3 c=alb*key*1.55;',
+    ' c+=sc*back*(0.9*edge+0.35*pow(lum,0.7))*vec3(1.0,0.80,0.55)*1.6*smoothstep(HZ,HZ+0.25,v.y);',
+    ' c*=1.0+0.08*smoothstep(0.2,1.0,wave)*(0.6+0.8*gust)*fg*smoothstep(-0.05,0.2,uSunElev);',
+    // night: cool starlight, desaturated, with faint highlights on the nearest ears
+    ' vec3 nite=vec3(dot(alb,vec3(0.3,0.5,0.2)))*vec3(0.050,0.060,0.090)*(0.5+1.6*edge*fg);',
+    ' float cool=smoothstep(-0.004,-0.09,uSunElev)*(1.0-uNight); vec3 bl=vec3(dot(alb,vec3(0.3,0.5,0.2)))*(zen*3.2+vec3(0.014,0.020,0.045))*(0.6+1.3*edge*fg);',
+    ' c=mix(c,max(bl,c*vec3(0.55,0.62,0.85)),cool*0.85);',
+    ' c=mix(c,max(c,nite),uNight);',
+    ' c=mix(c,hzc*0.8,(1.0-fg)*mix(0.22,0.10,smoothstep(0.05,0.3,uSunElev))*smoothstep(HZ+0.12,HZ,v.y));',      // aerial perspective near the horizon
+    ' return vec4(c,a); }',
+    'vec3 scene(vec2 v){',
+    ' vec3 sd=sunDir(); vec3 sc=sunCol(uSunElev)*smoothstep(-0.045,0.015,uSunElev);',
+    ' vec3 zen=skyLut(vec3(0.0,1.0,0.0),sd); vec3 hzc=skyLut(normalize(vec3(sd.x,0.01,sd.z)),sd);',
+    ' vec3 d=normalize(vec3((v.x-0.5)*16.0/9.0, (HZ-v.y), F));',
+    ' vec3 col=sky(normalize(vec3(d.x,max(d.y,0.0005),d.z)),sd,sc);',
+    ' vec4 f=field(v,sd,sc,zen,hzc); col=mix(col,f.rgb,f.a);',
+    // golden motes over the field
+    ' vec2 mq=v*vec2(26.0,15.0)+vec2(uTime*0.12,uTime*0.05); vec2 mid=floor(mq); vec2 mf=fract(mq)-0.5; float mr=h12(mid);',
+    ' vec2 mo=(h22(mid)-0.5)*0.7+0.12*vec2(sin(uTime*0.7+mr*6.0),cos(uTime*0.5+mr*5.0)); float md=length(mf-mo);',
+    ' float mtw=0.5+0.5*sin(uTime*(1.3+2.0*mr)+mr*20.0); float mot=step(0.88,mr)*exp(-md*md*240.0)*mtw*smoothstep(HZ-0.25,HZ+0.1,v.y);',
+    ' col+=(sc*0.9+vec3(0.6,0.7,1.0)*0.03*uNight)*mot*0.35;',
+    ' return col; }',
+    'vec3 aces(vec3 x){return clamp((x*(2.51*x+0.03))/(x*(2.43*x+0.59)+0.14),0.0,1.0);}',
+    'void main(){',
+    ' vec2 fc=gl_FragCoord.xy; float vx=(fc.x-uCover.x)/uCover.z; float vy=1.0-(fc.y-uCover.y)/uCover.w;',
+    ' vec2 uvA=vec2(vx,vy); vec2 uvB=uvA; float m=0.0; float boost=0.0;',
+    ' for(int i=0;i<6;i++){ vec4 A=uPA[i]; vec4 B=uPB[i]; float al=uPAl[i];',
+    '  if(al>0.002 && vx>=A.x && vx<A.y && vy>=A.z && vy<A.w){ vec2 c=vec2(A.x+A.y,A.z+A.w)*0.5;',
+    '   uvB=(uvA-c)/B.z+c+B.xy; boost=B.w/255.0; m=al;',
+    '   if(i==3){ float dd=length(vec2((vx-uCirc.x)*16.0/9.0,vy-uCirc.y))-uCirc.z; m*=clamp(dd/(1.2/1080.0)+0.5,0.0,1.0);} } }',
+    ' vec2 kc=vec2(0.5,HZ-0.06); vec2 a=(uvA-kc)/uZoom+kc+vec2(uPan,0.0); vec2 b=(fract(uvB)-kc)/uZoom+kc+vec2(uPan,0.0);',
+    ' float expo=mix(1.0,2.2,smoothstep(0.05,-0.30,uSunElev));',
+    ' vec3 c=scene(a)*expo; if(m>0.001){ c=mix(c,scene(b)*expo*(1.0+boost*0.9),m); }',
+    // bloom-ish lift of highlights, ACES, gamma, dreamy grade, scrim, grain
+    ' c+=max(c-0.9,0.0)*0.25; c=aces(c*1.05); c=pow(c,vec3(1.0/2.2));',
+    ' c=mix(c,c*c*(3.0-2.0*c),0.16); c+=vec3(0.006,0.004,0.010)*(1.0-c);',
+    ' float dv=max(smoothstep(0.03,0.22,uSunElev),smoothstep(-0.01,0.05,uSunElev)*(1.0-smoothstep(0.14,0.30,uSunElev))*0.5); float cl=dot(c,vec3(0.2126,0.7152,0.0722)); float cs=(max(c.r,max(c.g,c.b))-min(c.r,min(c.g,c.b)))/(max(c.r,max(c.g,c.b))+1e-3); c=max(mix(vec3(cl),c,1.0+0.30*dv*(1.0-cs)),0.0); c=mix(c,c*c*(3.0-2.0*c),0.18*dv);',
+    ' float vg=1.0-0.16*pow(length((uvA-0.5)*vec2(1.2,1.0)),2.2); c*=vg;',
+    ' float scr=exp(-((vx-0.5)*1.7)*((vx-0.5)*1.7)*3.0-((vy-0.47)*3.0)*((vy-0.47)*3.0));',
+    ' float sl=dot(c,vec3(0.2126,0.7152,0.0722)); float k=scr*(0.30+0.60*smoothstep(0.35,0.80,sl));',
+    ' vec3 tgt=c*0.74; float tl=dot(tgt,vec3(0.2126,0.7152,0.0722)); tgt=max(mix(vec3(tl),tgt,1.18),0.0); c=mix(c,tgt,k);',
+    ' c+=(h12(fc+fract(uTime)*91.7)-0.5)*0.016;',
+    ' gl_FragColor=vec4(clamp(c,0.0,1.0),1.0);}'
+  ].join('\n');
+
+  // ------------------------------------------------------------------ setup
+  var root = document.getElementById('cover');
+  if (!root) return;
+  var wrapper = root.querySelector('.video-wrapper') || root.querySelector('.cover__media');
+  var video = root.querySelector('.cover__media video');
+  var reduce = window.matchMedia && matchMedia('(prefers-reduced-motion: reduce)').matches;
+
+  var layer = document.createElement('div');
+  layer.className = 'genie-scene';
+  layer.setAttribute('aria-hidden', 'true');
+  var glc = document.createElement('canvas'); glc.className = 'genie-scene__gl';
+  var lnc = document.createElement('canvas'); lnc.className = 'genie-scene__lines';
+  layer.appendChild(glc); layer.appendChild(lnc);
+  wrapper.appendChild(layer);
+  layer.style.opacity = '1';
+  if (video) { try { video.pause(); } catch (e) {} video.removeAttribute('autoplay'); }
+  function ensureVideo() {   // the hero <source> is lazy (data-src); attach it on demand for the Clouds option
+    if (!video) return;
+    var srcs = video.querySelectorAll('source[data-src]'), changed = false;
+    for (var i = 0; i < srcs.length; i++) { if (!srcs[i].getAttribute('src')) { srcs[i].setAttribute('src', srcs[i].getAttribute('data-src')); changed = true; } }
+    if (changed || !video.currentSrc) { video.preload = 'auto'; try { video.load(); } catch (e) {} }
+  }
+  function playVideo() { if (!video) return; ensureVideo(); var pr = video.play(); if (pr && pr.catch) pr.catch(function () {}); }
+
+  // ------------------------------------------------------------------ visuals picker
+  var CHOICES = [['rotating', 'Rotating sky'], ['golden', 'Golden hour'], ['sunset', 'Sunset'], ['night', 'Night'], ['clouds', 'Clouds']];
+  var choice = 'rotating';
+  try { var sv = localStorage.getItem(STORE_KEY); if (sv && CHOICES.some(function (c) { return c[0] === sv; })) choice = sv; } catch (e) {}
+  var qsScene = qs.get('scene');
+  if (qsScene === 'field-day') qsScene = 'rotating';
+  if (qsScene && CHOICES.some(function (c) { return c[0] === qsScene; })) choice = qsScene;
+
+  var picker = document.createElement('div');
+  picker.className = 'genie-picker';
+  picker.innerHTML =
+    '<button type="button" class="genie-picker__toggle" aria-haspopup="listbox" aria-expanded="false" aria-label="Choose hero visuals">' +
+      '<svg class="genie-picker__icon" viewBox="0 0 24 24" aria-hidden="true"><circle cx="12" cy="12" r="4.2" fill="none" stroke="currentColor" stroke-width="1.6"/><path d="M12 2.8v2.4M12 18.8v2.4M2.8 12h2.4M18.8 12h2.4M5.5 5.5l1.7 1.7M16.8 16.8l1.7 1.7M5.5 18.5l1.7-1.7M16.8 7.2l1.7-1.7" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"/></svg>' +
+      '<span class="genie-picker__label"></span>' +
+      '<svg class="genie-picker__chev" viewBox="0 0 24 24" aria-hidden="true"><path d="M7 10l5 5 5-5" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>' +
+    '</button>' +
+    '<ul class="genie-picker__menu" role="listbox" tabindex="-1" aria-label="Hero visuals" hidden></ul>';
+  var coverEl = root.querySelector('.section-cover--full-page') || root;
+  coverEl.appendChild(picker);
+  var tog = picker.querySelector('.genie-picker__toggle'), menu = picker.querySelector('.genie-picker__menu'), lab = picker.querySelector('.genie-picker__label');
+  CHOICES.forEach(function (c) {
+    var li = document.createElement('li');
+    li.setAttribute('role', 'option'); li.id = 'genie-vis-' + c[0]; li.dataset.value = c[0]; li.tabIndex = -1; li.textContent = c[1];
+    menu.appendChild(li);
+  });
+  var opts = Array.prototype.slice.call(menu.children);
+  function labelOf(v) { for (var i = 0; i < CHOICES.length; i++) if (CHOICES[i][0] === v) return CHOICES[i][1]; return ''; }
+  function syncPicker() {
+    lab.textContent = labelOf(choice);
+    opts.forEach(function (o) { var on = o.dataset.value === choice; o.setAttribute('aria-selected', on ? 'true' : 'false'); });
+    menu.setAttribute('aria-activedescendant', 'genie-vis-' + choice);
+  }
+  function openMenu(focusIdx) {
+    menu.hidden = false; picker.classList.add('is-open'); tog.setAttribute('aria-expanded', 'true');
+    var i = typeof focusIdx === 'number' ? focusIdx : Math.max(0, opts.findIndex(function (o) { return o.dataset.value === choice; }));
+    opts[i].focus();
+  }
+  function closeMenu(refocus) {
+    menu.hidden = true; picker.classList.remove('is-open'); tog.setAttribute('aria-expanded', 'false');
+    if (refocus) tog.focus();
+  }
+  tog.addEventListener('click', function () { if (menu.hidden) openMenu(); else closeMenu(true); });
+  tog.addEventListener('keydown', function (e) { if (e.key === 'ArrowDown' || e.key === 'ArrowUp') { e.preventDefault(); openMenu(); } });
+  menu.addEventListener('click', function (e) { var li = e.target.closest('li'); if (li) { setChoice(li.dataset.value, true); closeMenu(true); } });
+  menu.addEventListener('keydown', function (e) {
+    var i = opts.indexOf(document.activeElement);
+    if (e.key === 'ArrowDown') { e.preventDefault(); opts[(i + 1) % opts.length].focus(); }
+    else if (e.key === 'ArrowUp') { e.preventDefault(); opts[(i - 1 + opts.length) % opts.length].focus(); }
+    else if (e.key === 'Home') { e.preventDefault(); opts[0].focus(); }
+    else if (e.key === 'End') { e.preventDefault(); opts[opts.length - 1].focus(); }
+    else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); if (i >= 0) { setChoice(opts[i].dataset.value, true); closeMenu(true); } }
+    else if (e.key === 'Escape' || e.key === 'Tab') { closeMenu(e.key === 'Escape'); }
+  });
+  document.addEventListener('click', function (e) { if (!picker.contains(e.target) && !menu.hidden) closeMenu(false); });
+  syncPicker();
+
+  // ------------------------------------------------------------------ poster fallback
+  function showPoster() {
+    var img = document.createElement('img');
+    img.className = 'genie-scene__poster'; img.alt = ''; img.src = 'media/field-golden.jpg';
+    layer.innerHTML = ''; layer.appendChild(img); layer.appendChild(lnc); layer.style.opacity = '1';
+    function paint() {
+      var r = layer.getBoundingClientRect(), dpr = Math.min(window.devicePixelRatio || 1, 2);
+      lnc.width = Math.round(r.width * dpr); lnc.height = Math.round(r.height * dpr);
+      var ctx = lnc.getContext('2d'), st = overlayState(0);
+      var sc = Math.max(lnc.width / 1920, lnc.height / 1080), fw = 1920 * sc, fh = 1080 * sc, x0 = (lnc.width - fw) / 2, y0 = (lnc.height - fh) / 2;
+      ctx.clearRect(0, 0, lnc.width, lnc.height); ctx.lineWidth = Math.max(1.1 * fh / 1080, 0.75);
+      st.lines.forEach(function (L) {
+        if (L[4] <= 0.002) return; ctx.strokeStyle = 'rgba(255,255,255,' + (0.8 * L[4]) + ')'; ctx.beginPath();
+        if (L[0] === 'h') { ctx.moveTo(x0 + L[2] * fw, y0 + L[1] * fh); ctx.lineTo(x0 + L[3] * fw, y0 + L[1] * fh); }
+        else { ctx.moveTo(x0 + L[1] * fw, y0 + L[2] * fh); ctx.lineTo(x0 + L[1] * fw, y0 + L[3] * fh); }
+        ctx.stroke();
+      });
+      ctx.strokeStyle = 'rgba(255,255,255,0.68)'; ctx.beginPath(); ctx.arc(x0 + st.circle[0] * fw, y0 + st.circle[1] * fh, st.circle[2] * fh, 0, Math.PI * 2); ctx.stroke();
+    }
+    paint(); window.addEventListener('resize', paint);
+  }
+
+  var gl = null;
+  if (!reduce) {
+    try { gl = glc.getContext('webgl', { antialias: false, alpha: false, premultipliedAlpha: false, preserveDrawingBuffer: false, powerPreference: 'high-performance' }); } catch (e) { gl = null; }
+  }
+  function setChoiceStatic(v) {   // used when there is no live renderer (poster mode)
+    choice = v; try { localStorage.setItem(STORE_KEY, v); } catch (e) {}
+    syncPicker();
+    var img = layer.querySelector('.genie-scene__poster');
+    if (v === 'clouds') { layer.style.transition = 'opacity .9s ease'; layer.style.opacity = '0'; playVideo(); }
+    else { layer.style.transition = 'opacity .9s ease'; layer.style.opacity = '1'; if (img) img.src = 'media/field-golden.jpg'; }
+  }
+  var setChoice = setChoiceStatic;
+  if (!gl) { showPoster(); if (choice === 'clouds') { layer.style.opacity = '0'; playVideo(); } return; }
+
+  function compile(type, src) {
+    var s = gl.createShader(type); gl.shaderSource(s, src); gl.compileShader(s);
+    if (!gl.getShaderParameter(s, gl.COMPILE_STATUS)) { var log = gl.getShaderInfoLog(s); gl.deleteShader(s); throw new Error(log); }
+    return s;
+  }
+  function program(fs) {
+    var p = gl.createProgram(); gl.attachShader(p, compile(gl.VERTEX_SHADER, VS)); gl.attachShader(p, compile(gl.FRAGMENT_SHADER, fs));
+    gl.bindAttribLocation(p, 0, 'a'); gl.linkProgram(p);
+    if (!gl.getProgramParameter(p, gl.LINK_STATUS)) throw new Error(gl.getProgramInfoLog(p));
+    return p;
+  }
+  var pSky, pMain;
+  try { pSky = program(FS_SKY); pMain = program(FS_MAIN); } catch (e) { window.__genieSceneError = String(e); showPoster(); return; }
+
+  var buf = gl.createBuffer(); gl.bindBuffer(gl.ARRAY_BUFFER, buf);
+  gl.bufferData(gl.ARRAY_BUFFER, new Float32Array([-1, -1, 1, -1, -1, 1, 1, 1]), gl.STATIC_DRAW);
+  gl.enableVertexAttribArray(0); gl.vertexAttribPointer(0, 2, gl.FLOAT, false, 0, 0);
+
+  var SKY_W = 128, SKY_H = 64;
+  var skyTex = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, skyTex);
+  gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, SKY_W, SKY_H, 0, gl.RGBA, gl.UNSIGNED_BYTE, null);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+  gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
+  var fbo = gl.createFramebuffer(); gl.bindFramebuffer(gl.FRAMEBUFFER, fbo);
+  gl.framebufferTexture2D(gl.FRAMEBUFFER, gl.COLOR_ATTACHMENT0, gl.TEXTURE_2D, skyTex, 0);
+  gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+
+  var IMGS = { field: 'media/field.jpg', alpha: 'media/field-alpha.jpg', stars: 'media/sky-stars.jpg', clouds: 'media/sky-clouds.jpg' };
+  var WRAP = { field: gl.CLAMP_TO_EDGE, alpha: gl.CLAMP_TO_EDGE, stars: gl.REPEAT, clouds: gl.REPEAT };
+  var tex = {}, nLoaded = 0;
+  Object.keys(IMGS).forEach(function (k) {
+    var tx = gl.createTexture(); tex[k] = tx;
+    gl.bindTexture(gl.TEXTURE_2D, tx);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0]));
+    var img = new Image(); img.decoding = 'async';
+    img.onload = function () {
+      gl.bindTexture(gl.TEXTURE_2D, tx);
+      gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, gl.RGB, gl.UNSIGNED_BYTE, img);
+      gl.generateMipmap(gl.TEXTURE_2D);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR_MIPMAP_LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+      gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, WRAP[k]); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, WRAP[k]);
+      nLoaded++;
+    };
+    img.onerror = function () { window.__genieSceneError = 'layer failed: ' + k; };
+    img.src = IMGS[k];
+  });
+
+  function U(p, n) { return gl.getUniformLocation(p, n); }
+  var uS = { size: U(pSky, 'uSize'), sun: U(pSky, 'uSunElev') };
+  var uM = {};
+  ['uCover', 'uTime', 'uSunElev', 'uSunAz', 'uStars', 'uNight', 'uDome', 'uZoom', 'uPan', 'uSky', 'uField', 'uAlpha', 'uStarsTex', 'uClouds', 'uPA', 'uPB', 'uPAl', 'uCirc']
+    .forEach(function (n) { uM[n] = U(pMain, n); });
+
+  // ------------------------------------------------------------------ sizing + quality
+  var mobile = /Mobi|Android|iPhone|iPad/i.test(navigator.userAgent) || (matchMedia('(pointer: coarse)').matches && Math.min(innerWidth, innerHeight) < 820);
+  var q = forcedQ || (mobile ? 0.5 : 0.75), qMin = 0.3, qMax = forcedQ || (mobile ? 0.6 : 0.85);
+  var W = 0, H = 0, LW = 0, LH = 0;
+  function resize() {
+    var r = layer.getBoundingClientRect(); var cw = Math.max(1, r.width), ch = Math.max(1, r.height);
+    var dpr = Math.min(window.devicePixelRatio || 1, 2);
+    var nw = Math.round(cw * Math.min(dpr, 1.5) * q), nh = Math.round(ch * Math.min(dpr, 1.5) * q);
+    if (nw !== W || nh !== H) { W = glc.width = nw; H = glc.height = nh; }
+    var lw = Math.round(cw * dpr), lh = Math.round(ch * dpr);
+    if (lw !== LW || lh !== LH) { LW = lnc.width = lw; LH = lnc.height = lh; }
+  }
+  function cover(w, h) { var s = Math.max(w / 1920, h / 1080); var fw = 1920 * s, fh = 1080 * s; return [(w - fw) / 2, (h - fh) / 2, fw, fh]; }
+
+  // ------------------------------------------------------------------ draw
+  var lastSun = 1e9;
+  var PA = new Float32Array(24), PB = new Float32Array(24), PAL = new Float32Array(6);
+  function drawGL(t, P, ot) {
+    if (Math.abs(P.sunElev - lastSun) > 0.0006) {
+      gl.bindFramebuffer(gl.FRAMEBUFFER, fbo); gl.viewport(0, 0, SKY_W, SKY_H); gl.useProgram(pSky);
+      gl.uniform2f(uS.size, SKY_W, SKY_H); gl.uniform1f(uS.sun, P.sunElev); gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null); lastSun = P.sunElev;
+    }
+    var st = overlayState(ot);
+    for (var i = 0; i < 6; i++) {
+      var p = st.panels[i];
+      PA[i * 4] = p[0]; PA[i * 4 + 1] = p[1]; PA[i * 4 + 2] = p[2]; PA[i * 4 + 3] = p[3];
+      PB[i * 4] = p[4]; PB[i * 4 + 1] = p[5]; PB[i * 4 + 2] = p[6]; PB[i * 4 + 3] = p[7]; PAL[i] = clean ? 0 : p[8];
+    }
+    var cv = cover(W, H);
+    gl.viewport(0, 0, W, H); gl.useProgram(pMain);
+    var units = [['uSky', skyTex], ['uField', tex.field], ['uAlpha', tex.alpha], ['uStarsTex', tex.stars], ['uClouds', tex.clouds]];
+    units.forEach(function (u, k) { gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, u[1]); gl.uniform1i(uM[u[0]], k); });
+    gl.uniform4f(uM.uCover, cv[0], cv[1], cv[2], cv[3]);
+    gl.uniform1f(uM.uTime, t); gl.uniform1f(uM.uSunElev, P.sunElev); gl.uniform1f(uM.uSunAz, P.sunAz);
+    gl.uniform1f(uM.uStars, P.stars); gl.uniform1f(uM.uNight, P.night); gl.uniform1f(uM.uDome, P.dome);
+    gl.uniform1f(uM.uZoom, 1.04 + 0.025 * Math.sin(t * 2 * Math.PI / CYCLE));
+    var vis = Math.min(1, (W / H) / (16 / 9)), maxPan = (1 - vis) * 0.5;
+    gl.uniform1f(uM.uPan, -maxPan * 0.45);
+    gl.uniform4fv(uM.uPA, PA); gl.uniform4fv(uM.uPB, PB); gl.uniform1fv(uM.uPAl, PAL);
+    gl.uniform3f(uM.uCirc, st.circle[0], st.circle[1], st.circle[2]);
+    gl.drawArrays(gl.TRIANGLE_STRIP, 0, 4);
+    return st;
+  }
+  var lctx = lnc.getContext('2d');
+  function drawLines(st) {
+    var cv = cover(LW, LH), x0 = cv[0], y0 = cv[1], fw = cv[2], fh = cv[3];
+    lctx.clearRect(0, 0, LW, LH);
+    lctx.lineWidth = Math.max(1.1 * fh / 1080, 0.75);
+    for (var i = 0; i < st.lines.length; i++) {
+      var L = st.lines[i]; if (clean || L[4] <= 0.002) continue;
+      lctx.strokeStyle = 'rgba(255,255,255,' + (0.80 * L[4]).toFixed(3) + ')';
+      lctx.beginPath();
+      if (L[0] === 'h') { var y = y0 + L[1] * fh; lctx.moveTo(x0 + L[2] * fw, y); lctx.lineTo(x0 + L[3] * fw, y); }
+      else { var x = x0 + L[1] * fw; lctx.moveTo(x, y0 + L[2] * fh); lctx.lineTo(x, y0 + L[3] * fh); }
+      lctx.stroke();
+    }
+    if (clean) return; lctx.strokeStyle = 'rgba(255,255,255,0.68)';
+    lctx.beginPath(); lctx.arc(x0 + st.circle[0] * fw, y0 + st.circle[1] * fh, st.circle[2] * fh, 0, Math.PI * 2); lctx.stroke();
+  }
+
+  // ------------------------------------------------------------------ clock: the scene time eases between
+  // the rotating cycle and a preset moment, so switching visuals glides (the sky turns there, never a cut)
+  var startT = qs.has('t') ? (parseFloat(qs.get('t')) || 0) : 0;
+  var epoch = performance.now() - startT * 1000;
+  var sceneT = null, glideFrom = 0, glideStart = -1, GLIDE = 2.2;
+  var layerOp = choice === 'clouds' ? 0 : 1, layerTarget = layerOp;
+  if (choice === 'clouds') ensureVideo();
+  layer.style.opacity = String(layerOp);
+  function cycleTime(now) { return freeze ? startT : (now - epoch) / 1000; }
+  function targetT(now) {
+    if (choice === 'rotating' || choice === 'clouds') return cycleTime(now);
+    var base = PRESETS[choice];
+    return freeze ? base : base;   // preset: hold the sky; motion (wind, twinkle, motes) keeps running via uTime
+  }
+  setChoice = function (v, persist) {
+    if (v === choice) return;
+    var now = performance.now();
+    glideFrom = sceneT === null ? targetT(now) : sceneT; glideStart = now;
+    var wasRot = choice === 'rotating';
+    choice = v;
+    if (persist) { try { localStorage.setItem(STORE_KEY, v); } catch (e) {} }
+    if (v === 'rotating' && !wasRot) {
+      // resume the cycle from wherever the sky currently is, so nothing jumps
+      epoch = now - (((glideFrom % CYCLE) + CYCLE) % CYCLE) * 1000; glideStart = -1;
+    }
+    layerTarget = v === 'clouds' ? 0 : 1;
+    if (v === 'clouds') playVideo();
+    syncPicker();
+  };
+
+  var visible = true, frames = [];
+  window.__genieScene = { fps: function () { return frames.length > 1 ? (frames.length - 1) * 1000 / (frames[frames.length - 1] - frames[0]) : 0; },
+                          quality: function () { return q; }, renderer: function () { var e = gl.getExtension('WEBGL_debug_renderer_info'); return e ? gl.getParameter(e.UNMASKED_RENDERER_WEBGL) : 'n/a'; },
+                          cycle: CYCLE, presets: PRESETS, choice: function () { return choice; }, loaded: function () { return nLoaded; },
+                          sun: function () { return sceneT === null ? null : sunDegAt(sceneT); }, set: function (v) { setChoice(v, false); } };
+  if ('IntersectionObserver' in window) new IntersectionObserver(function (es) { visible = es[0].isIntersecting; }).observe(layer);
+
+  var slow = 0, fast = 0, lastNow = 0;
+  function frame(now) {
+    requestAnimationFrame(frame);
+    if (!visible || document.hidden) { lastNow = 0; return; }
+    var tgt = targetT(now);
+    if (glideStart >= 0) {
+      var g = ease((now - glideStart) / 1000 / GLIDE);
+      // glide along the shortest way round the cycle
+      var d = ((tgt - glideFrom) % CYCLE + CYCLE * 1.5) % CYCLE - CYCLE * 0.5;
+      sceneT = glideFrom + d * g;
+      if (g >= 1) glideStart = -1;
+    } else sceneT = tgt;
+    // clouds option: fade the live layer out over the v3 video (and back)
+    layerOp += (layerTarget - layerOp) * 0.06; if (Math.abs(layerTarget - layerOp) < 0.002) layerOp = layerTarget;
+    layer.style.opacity = layerOp.toFixed(3);
+    if (layerOp <= 0.001) { if (video && video.paused && !freeze) playVideo(); lastNow = 0; return; }
+    if (layerOp >= 0.999 && video && !video.paused) { try { video.pause(); } catch (e) {} }
+    if (nLoaded < 4) return;
+    var timeAnim = freeze ? startT : (now - epoch) / 1000;   // drives wind/twinkle/motes, always alive
+    var P = sceneParams(sceneT);
+    resize();
+    var st = drawGL(timeAnim, P, ((timeAnim % OVERLAY_T) + OVERLAY_T) % OVERLAY_T);
+    drawLines(st);
+    frames.push(now); if (frames.length > 120) frames.shift();
+    if (lastNow && !forcedQ) {
+      var dt = now - lastNow;
+      if (dt > 22) { slow++; fast = 0; } else if (dt < 14) { fast++; slow = 0; } else { slow = fast = 0; }
+      if (slow > 20 && q > qMin) { q = Math.max(qMin, q - 0.08); slow = 0; }
+      if (fast > 120 && q < qMax) { q = Math.min(qMax, q + 0.05); fast = 0; }
+    }
+    lastNow = now;
+  }
+  requestAnimationFrame(frame);
+})();
