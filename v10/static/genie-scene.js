@@ -223,10 +223,14 @@
     '  vec2 st=vec2(atan(q.x,q.z)/(2.0*PI)+0.5, acos(clamp(q.y,-1.0,1.0))/PI);',
     '  vec3 star=vec3(0.0);',
     '  float pa=1.32/(uCover.z*uZoom);',                                     // angular size of one device pixel
-    '  for(int L=0;L<2;L++){ float R=(L==0)?520.0:190.0; vec3 pq=q*R; vec3 cl=floor(pq);',     // crisp point stars on the sphere (3D cell hash)
-    '   float hs=h12(cl.xy+cl.z*17.31+float(L)*41.7); if(hs>((L==0)?0.955:0.985)){',
-    '    vec3 o=vec3(h22(cl.yz+cl.x*3.1),h12(cl.zx+7.7))*((L==0)?0.5:0.24)+((L==0)?0.25:0.38); vec3 sdir=normalize(cl+o);',
-    '    vec3 fr=pq-cl; float ew=smoothstep(0.0,0.14,min(min(min(fr.x,fr.y),fr.z),min(min(1.0-fr.x,1.0-fr.y),1.0-fr.z)));',   // soft cell-edge window: big glows never clip
+    // stars live in a 3D grid on the sphere; the grid only says WHICH stars exist. Each pixel visits the cells around it (2x2x2 for
+    // the 1-px faint layer, 3x3x3 for the sparse bright layer whose glows are wide), so every star is drawn in full from its own centre.
+    '  for(int L=0;L<2;L++){ float R=(L==0)?520.0:190.0; vec3 pq=q*R; vec3 cb=(L==0)?floor(pq-0.5):floor(pq)-1.0;',
+    '   for(int n=0;n<27;n++){ if(L==0 && n>=8) break;',
+    '   vec3 cl=(L==0)? cb+vec3(mod(float(n),2.0),mod(floor(float(n)*0.5),2.0),floor(float(n)*0.25)) : cb+vec3(mod(float(n),3.0),mod(floor(float(n)/3.0),3.0),floor(float(n)/9.0));',
+    '   float hs=h12(cl.xy+cl.z*17.31+float(L)*41.7);',
+    '   vec3 o=vec3(h22(cl.yz+cl.x*3.1),h12(cl.zx+7.7))*0.5+0.25; vec3 sdir=normalize(cl+o);',
+    '   vec3 own=floor(sdir*R); if(hs>((L==0)?0.953:0.984) && own==cl){',   // own==cl: the star must sit in its own cell so the neighbour search always finds it (keeps ~95%; thresholds nudged to hold density)
     '    vec3 df=q-sdir; float dd=dot(df,df)/(pa*pa);',
     // magnitude: power law within each layer (count x2.5 per magnitude); bright layer -1.5..3, faint layer 3..6.5
     '    float um=h12(cl.zy*2.71+cl.x*0.37+float(L)*3.3+11.1); float mag=(L==0)? 4.0+log(1.0+um*(pow(2.5,2.5)-1.0))/log(2.5) : -2.0+log(1.0+um*(pow(2.5,6.0)-1.0))/log(2.5);',   // independent hash (v10 fix: was correlated with hs -> all mags 1.9-2.6)
@@ -245,8 +249,8 @@
     '     if(slot>0.5){ float cid=floor(h12(vec2(sid*3.3,slot*1.7))*((N>2.5)?7.0:5.0)); tcol=mix(tint,starPal(cid),uTwC.w); } }',
     '    if(uTwDbg>0.5){ vec3 dc=vec3(0.35); if(isTw>0.5) dc=vec3(1.0); if(N>0.5) dc=(N<1.5)?vec3(1,0,0):(N<2.5)?vec3(0,1,0):(N<3.5)?vec3(0,0.3,1):(N<4.5)?vec3(1,1,0):vec3(1,0,1);',
     '     star+=dc*smoothstep(4.0,1.5,dd)*1.5; } else {',
-    '    float core=exp(-dd*mix(1.1,0.30,big)); float glow=exp(-dd*mix(0.12,0.045,big))*mix(0.05,0.16,big);',   // 1px faint .. ~3px core + soft glow
-    '    star+=tcol*(core+glow*b)*b*tw*vis*(1.0+2.5*big)*ew; } } }',
+    '    float core=exp(-dd*mix(1.1,0.32,big)); float glow=exp(-dd*mix(0.12,0.075,big))*mix(0.05,0.16,big);',   // radial from the star centre, in device px: 1px faint .. ~3px core + Gaussian glow
+    '    star+=tcol*(core+glow*b)*b*tw*vis*(1.0+2.5*big); } } } }',
     // Milky Way: a band fixed on the star sphere, sampled in its OWN galactic frame (longitude along the band, latitude across it).
     // The only coordinate singularities are the galactic poles, where the band weight is ~0, so nothing can pinch or streak.
     '  const vec3 GN=vec3(0.66,-0.66,-0.33)/0.9950; const vec3 GE1=vec3(0.7071,0.7071,0.0); vec3 GE2=cross(GN,GE1);',
