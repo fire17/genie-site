@@ -41,8 +41,8 @@
     .forEach(function (m) { if (qs.has(m[0])) { var v = parseFloat(qs.get(m[0])); if (isFinite(v)) TWINKLE[m[1]] = Math.max(0, Math.min(m[1] === 'speed' || m[1] === 'colorSpeed' ? 5 : 1, v)); } });
   var twDebug = qs.get('twDebug') === '1';
   // Milky Way fine detail (0..2): micro-star field, dust filaments, high-res grain.  ?mwStars= ?mwFil= ?mwGrain=
-  var MW_DETAIL = { stars: 1.0, filaments: 1.0, grain: 0.0 };   // grain off: the tile's high-pass read as brushed paper
-  [['mwStars', 'stars'], ['mwFil', 'filaments'], ['mwGrain', 'grain']].forEach(function (m) { if (qs.has(m[0])) { var v = parseFloat(qs.get(m[0])); if (isFinite(v)) MW_DETAIL[m[1]] = Math.max(0, Math.min(2, v)); } });   // verification: paint stars by twinkle category instead of rendering them
+  var MW_DETAIL = { stars: 1.0, filaments: 0.4, grain: 0.0, tile: 0.95 };   // filaments eased: the tile carries real lanes now   // grain off: the tile's high-pass read as brushed paper
+  [['mwStars', 'stars'], ['mwFil', 'filaments'], ['mwGrain', 'grain'], ['mwTile', 'tile']].forEach(function (m) { if (qs.has(m[0])) { var v = parseFloat(qs.get(m[0])); if (isFinite(v)) MW_DETAIL[m[1]] = Math.max(0, Math.min(2, v)); } });   // verification: paint stars by twinkle category instead of rendering them
   var forcedQ = qs.has('q') ? Math.max(0.25, Math.min(1, parseFloat(qs.get('q')) || 1)) : 0;
 
   function clamp(x, a, b) { return x < a ? a : x > b ? b : x; }
@@ -170,7 +170,7 @@
   var FS_MAIN = [
     'precision highp float;',
     'uniform vec4 uCover; uniform float uTime; uniform float uSunElev; uniform float uSunAz; uniform float uStars; uniform float uNight; uniform float uDome; uniform float uZoom; uniform float uPan; uniform float uMagLim; uniform float uMW; uniform vec4 uTw; uniform vec4 uTwC; uniform float uTwDbg;',
-    'uniform sampler2D uSky; uniform sampler2D uField; uniform sampler2D uAlpha; uniform sampler2D uStarsTex; uniform sampler2D uClouds; uniform sampler2D uDetail; uniform float uTexPx; uniform sampler2D uDso; uniform sampler2D uMwDet; uniform float uDsoOn; uniform float uDsoVis; uniform float uDsoK; uniform float uUiTop; uniform vec3 uMwD;',
+    'uniform sampler2D uSky; uniform sampler2D uField; uniform sampler2D uAlpha; uniform sampler2D uStarsTex; uniform sampler2D uClouds; uniform sampler2D uDetail; uniform float uTexPx; uniform sampler2D uDso; uniform float uDsoOn; uniform float uDsoVis; uniform float uDsoK; uniform float uUiTop; uniform vec3 uMwD; uniform vec4 uTextBox; uniform sampler2D uMwTile; uniform float uMwTileOn; uniform float uMwT;',
     'uniform vec4 uPA[6]; uniform vec4 uPB[6]; uniform float uPAl[6]; uniform vec3 uCirc;',
     'const float PI=3.14159265; const float HZ=0.565; const float F=1.15;',
     'float h12(vec2 p){vec3 p3=fract(vec3(p.xyx)*0.1031);p3+=dot(p3,p3.yzx+33.33);return fract((p3.x+p3.y)*p3.z);}',
@@ -284,14 +284,24 @@
     // blobs) clamp to the blur -- lanes stay crisp, blobs vanish; resolved micro-stars below replace them
     '  float l0=dot(p0,vec3(0.333)), l5=dot(p5,vec3(0.333)); vec3 pl=p0*min(1.0,(l5+0.004)/(l0+0.004))*mix(1.0,l0/max(l5,0.004),0.0);',
     '  pl*=1.0+0.45*min(0.0,l0-l5)/max(l5,0.03);',   // deepen the dark lanes a touch (local contrast, dark side only)
+    '  float mlum0=l5*band;',
     '  vec3 base=pow(max(pl,0.0),vec3(1.5))*band*(0.40+0.60*fbm3(vec2(lon*3.0,mwb*9.0)));',
+    // v11.1: real mid-scale lane + star-cloud structure from a 2048 photographic tile mapped along the band (~0.7 texel per device px on a
+    // 390@3 phone, ~1 on desktop). Used as a luminance RATIO against its own blur, so the plate stays the colour + shape guide.
+    // tile ON: the plate contributes only its LOW-frequency colour/brightness (blurred) -- its own 0.1-texel lane mask is what read as
+    // camouflage blobs -- and the 2048 photographic tile supplies all lane/cloud structure from mid scale down to ~1 device px.
+    '  if(uMwTileOn>0.5){ vec2 tu=vec2(lon*2.6,mwb*7.4)+vec2(0.13,0.41); vec3 tc=texture2D(uMwTile,tu).rgb, tb=texture2D(uMwTile,tu,6.0).rgb;',
+    '   float tr=pow(clamp((dot(tc,vec3(0.333))+0.015)/(dot(tb,vec3(0.333))+0.015),0.05,3.5),1.25);',
+    '   vec3 plLow=pow(max(p5,0.0),vec3(1.5))*band*(0.40+0.60*fbm3(vec2(lon*3.0,mwb*9.0)))*1.15;',
+    '   vec3 tcol=tc/max(dot(tc,vec3(0.333)),0.02); vec3 tiled=plLow*tr*mix(vec3(1.0),tcol,0.35);',
+    '   base=mix(base,tiled,uMwT*smoothstep(0.0,0.08,mlum0)); }',
     '  vec3 bblur=pow(p5,vec3(1.5))*band*0.7;',
     '  float mlum=dot(base,vec3(0.333)); float dreg=smoothstep(0.0,0.45,1.0-mlum/max(dot(bblur,vec3(0.333)),1e-3));',
     '  vec2 fw=vec2(lon*38.0,mwb*130.0); fw+=vec2(fbm3(fw*0.35),fbm3(fw*0.35+7.3))*1.6;',
     '  float r1=1.0-abs(fbm3(fw)*2.0-1.0); float r2=1.0-abs(fbm3(fw*3.3+11.0)*2.0-1.0);',
     '  float fil=smoothstep(0.80,0.97,r1)*0.6+smoothstep(0.84,0.985,r2)*0.4;',
     '  float lanes=1.0-0.70*uMwD.y*fil*smoothstep(0.35,0.0,abs(mwb))*(0.30+0.70*dreg);',
-    '  vec2 bu=vec2(lon*5.0,mwb*18.0); vec2 u2=bu*1.9+vec2(0.37,0.13); vec3 g2=texture2D(uMwDet,u2).rgb, gb=texture2D(uMwDet,u2,4.0).rgb;',
+    '  vec2 bu=vec2(lon*5.0,mwb*18.0); vec2 u2=bu*1.9+vec2(0.37,0.13); vec3 g2=texture2D(uMwTile,u2).rgb, gb=texture2D(uMwTile,u2,4.0).rgb;',
     '  float grain=mix(1.0,clamp(dot(g2,vec3(0.333))/max(dot(gb,vec3(0.333)),0.03),0.4,2.2),uMwD.z);',
     '  vec3 ms=vec3(0.0); if(band>0.02 && uMwD.x>0.001){ vec3 pq2=q*1400.0; vec3 cb2=floor(pq2-0.5); float pd=0.34*smoothstep(0.012,0.26,mlum)*uMwD.x;',   // sparse: only bright star clouds get dense
     '   for(int n=0;n<8;n++){ vec3 cl2=cb2+vec3(mod(float(n),2.0),mod(floor(float(n)*0.5),2.0),floor(float(n)*0.25));',
@@ -310,6 +320,8 @@
     '  dso+=dsoSprite(q,vec3(-0.72707,0.41075,-0.55014),0.0511,0.0000,6.0,0.95);',   // ring
     '  dso+=dsoSprite(q,vec3(0.40358,-0.31804,-0.85789),0.1277,0.5236,7.0,0.85);',   // lmc
     '   float svy=HZ-d.y/max(d.z,0.05)*F; float ui=smoothstep(uUiTop-0.05,uUiTop+0.04,svy);',   // fade under the header/picker zone
+    '   vec2 tb=uTextBox.xy, th=uTextBox.zw; vec2 sv=vec2(0.5+d.x/max(d.z,0.05)*F*9.0/16.0, svy);',   // headline box (field uv): objects never sit on the H1
+    '   vec2 tq=max(abs(sv-tb)-th,0.0); ui*=smoothstep(0.0,0.06,length(tq*vec2(16.0/9.0,1.0)));',
     '   star+=dso*uDsoVis*0.85*smoothstep(0.05,0.22,d.y)*ui*(1.0-uTwDbg); }',   // extinction: objects fade out low over the horizon (no comet-like low streaks)
     '  float ext=smoothstep(0.0,0.18,d.y);',                               // atmospheric extinction near the horizon
     '  c+=star*uStars*mix(0.25,1.0,ext);',
@@ -543,7 +555,7 @@
   // v11: deep-sky atlas (4096x2048, 8 objects) + Milky Way detail tile are LAZY: fetched only once dusk begins (or for a night preset),
   // never block first paint; until then the shader samples a 1x1 black placeholder and uDsoOn=0.
   function blackTex() { var t = gl.createTexture(); gl.bindTexture(gl.TEXTURE_2D, t); gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGB, 1, 1, 0, gl.RGB, gl.UNSIGNED_BYTE, new Uint8Array([0, 0, 0])); return t; }
-  var dsoTex = null, mwDetTex = null, dsoReady = false, dsoRequested = false;
+  var dsoTex = null, mwDetTex = null, mwTileTex = null, dsoReady = false, dsoRequested = false;
   function loadLazy(url, wrap, done) {
     var img = new Image(); img.decoding = 'async';
     img.onload = function () {
@@ -561,7 +573,7 @@
     if (dsoRequested) return; dsoRequested = true;
     var n = 0, fin = function () { if (++n === 2) dsoReady = true; };
     loadLazy('media/dso-atlas.webp', gl.CLAMP_TO_EDGE, function (t) { dsoTex = t; fin(); });
-    loadLazy('media/mw-detail.webp', gl.REPEAT, function (t) { mwDetTex = t; fin(); });
+    loadLazy('media/mw-tiles.webp', gl.REPEAT, function (t) { mwTileTex = t; fin(); });
   }
   var aniso = gl.getExtension('EXT_texture_filter_anisotropic') || gl.getExtension('WEBKIT_EXT_texture_filter_anisotropic');
   var anisoMax = aniso ? Math.min(8, gl.getParameter(aniso.MAX_TEXTURE_MAX_ANISOTROPY_EXT)) : 0;
@@ -586,7 +598,7 @@
   function U(p, n) { return gl.getUniformLocation(p, n); }
   var uS = { size: U(pSky, 'uSize'), sun: U(pSky, 'uSunElev') };
   var uM = {};
-  ['uCover', 'uTime', 'uSunElev', 'uSunAz', 'uStars', 'uNight', 'uDome', 'uZoom', 'uPan', 'uMagLim', 'uMW', 'uTw', 'uTwC', 'uTwDbg', 'uSky', 'uField', 'uAlpha', 'uStarsTex', 'uClouds', 'uDetail', 'uDso', 'uMwDet', 'uDsoOn', 'uDsoVis', 'uDsoK', 'uUiTop', 'uMwD', 'uTexPx', 'uPA', 'uPB', 'uPAl', 'uCirc']
+  ['uCover', 'uTime', 'uSunElev', 'uSunAz', 'uStars', 'uNight', 'uDome', 'uZoom', 'uPan', 'uMagLim', 'uMW', 'uTw', 'uTwC', 'uTwDbg', 'uSky', 'uField', 'uAlpha', 'uStarsTex', 'uClouds', 'uDetail', 'uDso', 'uDsoOn', 'uDsoVis', 'uDsoK', 'uUiTop', 'uMwD', 'uTextBox', 'uMwTile', 'uMwTileOn', 'uMwT', 'uTexPx', 'uPA', 'uPB', 'uPAl', 'uCirc']
     .forEach(function (n) { uM[n] = U(pMain, n); });
 
   // ------------------------------------------------------------------ sizing + quality
@@ -624,11 +636,11 @@
     var cv = cover(W, H);
     gl.viewport(0, 0, W, H); gl.useProgram(pMain);
     if (!blackT) blackT = blackTex(); if (P.sunElev < -0.02) requestNightLayers();
-    var units = [['uSky', skyTex], ['uField', tex.field], ['uAlpha', tex.alpha], ['uStarsTex', tex.stars], ['uClouds', tex.clouds], ['uDetail', tex.detail], ['uDso', dsoTex || blackT], ['uMwDet', mwDetTex || blackT]];
+    var units = [['uSky', skyTex], ['uField', tex.field], ['uAlpha', tex.alpha], ['uStarsTex', tex.stars], ['uClouds', tex.clouds], ['uDetail', tex.detail], ['uDso', dsoTex || blackT], ['uMwTile', mwTileTex || blackT]];
     units.forEach(function (u, k) { gl.activeTexture(gl.TEXTURE0 + k); gl.bindTexture(gl.TEXTURE_2D, u[1]); gl.uniform1i(uM[u[0]], k); });
     gl.uniform4f(uM.uCover, cv[0], cv[1], cv[2], cv[3]);
     gl.uniform1f(uM.uTime, t); gl.uniform1f(uM.uSunElev, P.sunElev); gl.uniform1f(uM.uSunAz, P.sunAz);
-    gl.uniform1f(uM.uStars, P.stars); gl.uniform1f(uM.uMagLim, P.magLim); gl.uniform1f(uM.uMW, P.mw); gl.uniform1f(uM.uDsoOn, dsoReady ? 1 : 0); gl.uniform1f(uM.uDsoVis, P.dso); var portrait = H > W; gl.uniform1f(uM.uDsoK, portrait ? 0.5 : 1.0); gl.uniform1f(uM.uUiTop, portrait ? 0.17 : 0.12); gl.uniform3f(uM.uMwD, MW_DETAIL.stars, MW_DETAIL.filaments, MW_DETAIL.grain);
+    gl.uniform1f(uM.uStars, P.stars); gl.uniform1f(uM.uMagLim, P.magLim); gl.uniform1f(uM.uMW, P.mw); gl.uniform1f(uM.uDsoOn, dsoReady ? 1 : 0); gl.uniform1f(uM.uDsoVis, P.dso); var portrait = H > W; gl.uniform1f(uM.uDsoK, portrait ? 0.5 : 1.0); gl.uniform1f(uM.uUiTop, portrait ? 0.17 : 0.12); gl.uniform3f(uM.uMwD, MW_DETAIL.stars, MW_DETAIL.filaments, MW_DETAIL.grain); setTextBox(); gl.uniform1f(uM.uMwTileOn, mwTileTex ? 1 : 0); gl.uniform1f(uM.uMwT, MW_DETAIL.tile);
     gl.uniform4f(uM.uTw, TWINKLE.ratio, TWINKLE.intensity, TWINKLE.speed, 0.0); gl.uniform4f(uM.uTwC, TWINKLE.colorRatio, TWINKLE.colorDecay, TWINKLE.colorSpeed, TWINKLE.colorStrength); gl.uniform1f(uM.uTwDbg, twDebug ? 1 : 0); gl.uniform1f(uM.uNight, P.night); gl.uniform1f(uM.uDome, P.dome);
     gl.uniform1f(uM.uZoom, kenBurns(sceneT === null ? t : sceneT));
     var vis = Math.min(1, (W / H) / (16 / 9)), maxPan = (1 - vis) * 0.5;
@@ -647,6 +659,22 @@
     var Ps = sceneParams(HK[1][0]), e = Ps.sunElev, az = Ps.sunAz, dz = Math.cos(az) * Math.cos(e), dx = Math.sin(az) * Math.cos(e);
     var sunX = 0.5 + dx / dz * 1.15 * 9 / 16;
     return clamp(sunX - 0.5 - vis * 0.33, -maxPan, maxPan);
+  }
+  // headline box in field-uv (cover space, before zoom/pan), measured from the DOM; objects fade out over it
+  var tbCache = null, tbAt = 0;
+  function setTextBox() {
+    var now = performance.now();
+    if (!tbCache || now - tbAt > 1000) {
+      tbAt = now; var el = root.querySelector('h1'), r = layer.getBoundingClientRect();
+      if (el && r.width > 0) {
+        var b = el.getBoundingClientRect(), cv = cover(r.width, r.height), z = kenBurns(sceneT === null ? 0 : sceneT);
+        var vis = Math.min(1, (r.width / r.height) / (16 / 9)), pan = viewPan(sceneParams(sceneT === null ? 0 : sceneT), (1 - vis) * 0.5, vis), kc = [0.5, 0.565 - 0.06];
+        var toF = function (px, py) { var ux = (px - r.left - cv[0]) / cv[2], uy = (py - r.top - cv[1]) / cv[3]; return [(ux - kc[0]) / z + kc[0] + pan, (uy - kc[1]) / z + kc[1]]; };
+        var a = toF(b.left - 24, b.top - 24), c = toF(b.right + 24, b.bottom + 24);
+        tbCache = [(a[0] + c[0]) / 2, (a[1] + c[1]) / 2, Math.abs(c[0] - a[0]) / 2, Math.abs(c[1] - a[1]) / 2];
+      } else tbCache = [0.5, 0.5, 0.0, 0.0];
+    }
+    gl.uniform4f(uM.uTextBox, tbCache[0], tbCache[1], tbCache[2], tbCache[3]);
   }
   var lctx = lnc.getContext('2d');
   function drawLines(st) {
